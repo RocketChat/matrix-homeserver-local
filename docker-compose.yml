@@ -49,9 +49,6 @@ services:
 # HomeServer 1 (synapse)
   hs1:
     image: matrixdotorg/synapse:latest
-    # build:
-    #   context: ../synapse
-    #   dockerfile: ../synapse/docker/Dockerfile
     container_name: hs1
     entrypoint: |
       sh -c
@@ -138,7 +135,8 @@ services:
 
 # Rocket.Chat rc1 (container)
   rc1:
-    image: rocketchat/rocket.chat:7.11.0-rc.0
+    image: rocketchat/rocket.chat:7.11.0-rc.6
+    # image: rocketchat/rocket.chat:pr-37246.official
     container_name: rc1
     environment:
       ROOT_URL: https://rc1
@@ -153,15 +151,20 @@ services:
       OVERWRITE_SETTING_Federation_Service_Matrix_Signing_Key: ${MATRIX_SIGNING_KEY_RC1}
       OVERWRITE_SETTING_Cloud_Workspace_Client_Id: temp_id
       OVERWRITE_SETTING_Cloud_Workspace_Client_Secret: temp_secret
+      SERVER_DISCOVERY_CACHE_MAX_AGE: 0
       ADMIN_USERNAME: admin
       ADMIN_PASS: admin
       ADMIN_EMAIL: admin@admin.com
+      SERVER_NODE_OPTIONS: "--inspect=0.0.0.0:9229"
+      NODE_OPTIONS: "--inspect=0.0.0.0:9229"
     volumes:
       - ./traefik/certs/ca/rootCA.crt:/usr/local/share/ca-certificates/rootCA.pem
     networks:
       - rc1-net
     depends_on:
       - mongo
+    # ports:
+    #   - "9229:9229"
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.rc1.rule=Host(`rc1`)"
@@ -178,7 +181,8 @@ services:
 
 # Rocket.Chat rc2 (container)
   rc2:
-    image: rocketchat/rocket.chat:7.11.0-rc.0
+    image: rocketchat/rocket.chat:7.11.0-rc.6
+    # image: ghcr.io/rocketchat/rocket.chat:pr-37246.official
     container_name: rc2
     environment:
       ROOT_URL: https://rc2
@@ -193,15 +197,20 @@ services:
       OVERWRITE_SETTING_Federation_Service_Matrix_Signing_Key: ${MATRIX_SIGNING_KEY_RC2}
       OVERWRITE_SETTING_Cloud_Workspace_Client_Id: temp_id
       OVERWRITE_SETTING_Cloud_Workspace_Client_Secret: temp_secret
+      SERVER_DISCOVERY_CACHE_MAX_AGE: 0
       ADMIN_USERNAME: admin
       ADMIN_PASS: admin
       ADMIN_EMAIL: admin@admin.com
+      SERVER_NODE_OPTIONS: "--inspect=0.0.0.0:9229"
+      NODE_OPTIONS: "--inspect=0.0.0.0:9229"
     volumes:
       - ./traefik/certs/ca/rootCA.crt:/usr/local/share/ca-certificates/rootCA.pem
     networks:
       - rc2-net
     depends_on:
       - mongo
+    # ports:
+    #   - "9229:9229"
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.rc2.rule=Host(`rc2`)"
