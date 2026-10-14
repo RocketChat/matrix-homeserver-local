@@ -60,3 +60,23 @@ ip_range_whitelist:
   - '0.0.0.0/0'
 
 # vim:ft=yaml
+
+# MatrixRTC (Element Call): the LiveKit transport its clients discover at
+# /_matrix/client/unstable/org.matrix.msc4143/rtc/transports, sticky events for Matrix 2.0
+# call memberships, and delayed events so a vanished client leaves its call.
+experimental_features:
+  msc4143_enabled: true
+  msc4222_enabled: true
+  msc4354_enabled: true
+max_event_delay_duration: 24h
+matrix_rtc:
+  transports:
+    - type: livekit
+      livekit_service_url: https://hs1/livekit/jwt
+# Call key sharing is bursty, and the delayed-leave heartbeat runs every few seconds.
+rc_message:
+  per_second: 0.5
+  burst_count: 30
+rc_delayed_event_mgmt:
+  per_second: 1
+  burst_count: 20

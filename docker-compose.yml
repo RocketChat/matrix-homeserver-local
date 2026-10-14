@@ -5,6 +5,7 @@ networks:
   rc2-net:
   rc_host-net:
   element-net:
+  livekit_hs1-net:
 
 services:
   traefik:
@@ -45,6 +46,8 @@ services:
         aliases: [hs1, hs2, rc1, rc2, rc.host, rocketchat.host]
       element-net:
         aliases: [hs1, hs2, rc1, rc2, rc.host, rocketchat.host, element]
+      livekit_hs1-net:
+        aliases: [hs1, hs2, rc1, rc2, rc.host, rocketchat.host]
 
 # HomeServer 1 (synapse)
   hs1:
@@ -132,6 +135,62 @@ services:
       - "traefik.http.middlewares.element.redirectscheme.scheme=https"
       - "traefik.http.routers.element-http.rule=Host(`element`)"
       - "traefik.http.routers.element-http.middlewares=element"
+
+# MatrixRTC for hs1: the LiveKit SFU its users publish on in Element Call, and the
+# authorization service (lk-jwt-service) that issues tokens for it. The service shares the
+# SFU's network namespace, so ws://localhost:7880 is the SFU both for the service (which
+# creates rooms on it) and for browsers on this Mac. Synapse announces the service in
+# matrix_rtc.transports (hs1/homeserver.yaml), reached through traefik at
+# https://hs1/livekit/jwt.
+  livekit-hs1:
+    image: livekit/livekit-server:v1.13.7
+    container_name: livekit-hs1
+    restart: unless-stopped
+    environment:
+      # Container ports equal the host ports: LiveKit advertises its own ports in ICE
+      # candidates, so a remapped port would point browsers at the wrong one.
+      LIVEKIT_CONFIG: |
+        port: 7880
+        rtc:
+          tcp_port: 7881
+          udp_port: 7882
+          use_external_ip: false
+          node_ip: 127.0.0.1
+        keys:
+          ${LIVEKIT_HS1_API_KEY:-hs1devkey}: ${LIVEKIT_HS1_API_SECRET:-hs1-dev-secret-0123456789abcdef0123456789}
+    ports:
+      - "127.0.0.1:7880:7880/tcp"
+      - "127.0.0.1:7881:7881/tcp"
+      - "127.0.0.1:7882:7882/udp"
+    networks:
+      - livekit_hs1-net
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.lkjwt-hs1.rule=Host(`hs1`) && PathPrefix(`/livekit/jwt`)"
+      - "traefik.http.routers.lkjwt-hs1.entrypoints=websecure"
+      - "traefik.http.routers.lkjwt-hs1.tls=true"
+      - "traefik.http.routers.lkjwt-hs1.middlewares=lkjwt-hs1-strip"
+      - "traefik.http.middlewares.lkjwt-hs1-strip.stripprefix.prefixes=/livekit/jwt"
+      - "traefik.http.routers.lkjwt-hs1.service=lkjwt-hs1"
+      - "traefik.http.services.lkjwt-hs1.loadbalancer.server.port=8080"
+
+  lk-jwt-hs1:
+    image: ghcr.io/element-hq/lk-jwt-service:0.9.0
+    container_name: lk-jwt-hs1
+    restart: unless-stopped
+    network_mode: service:livekit-hs1
+    depends_on:
+      - livekit-hs1
+    environment:
+      LIVEKIT_URL: ws://localhost:7880
+      LIVEKIT_KEY: ${LIVEKIT_HS1_API_KEY:-hs1devkey}
+      LIVEKIT_SECRET: ${LIVEKIT_HS1_API_SECRET:-hs1-dev-secret-0123456789abcdef0123456789}
+      # hs1's users may create calls on this SFU; members of other servers (rc.host, rc1,
+      # rc2) may only watch calls that already exist, as in a real deployment.
+      LIVEKIT_FULL_ACCESS_HOMESERVERS: hs1
+      LIVEKIT_JWT_BIND: ":8080"
+      # The local servers use mkcert certificates the service does not trust.
+      LIVEKIT_INSECURE_SKIP_VERIFY_TLS: YES_I_KNOW_WHAT_I_AM_DOING
 
 # Rocket.Chat rc1 (container)
   rc1:
