@@ -16,6 +16,12 @@ help:
 	@echo "  make create-user-hs2 - Create admin user in hs2"
 	@echo "  make create-users-hs - Create admin users in hs1 and hs2"
 	@echo "  make check-env       - Check if .env exists and required variables are set (auto-creates from .env.example if missing)"
+	@echo "\nMatrixRTC calls (see README.md):"
+	@echo "  make matrixrtc-build - Build the Rocket.Chat image for rc1 and rc2 from ROCKETCHAT_DIR"
+	@echo "  make matrixrtc-up    - Start rc1, rc2, hs1, Element and their LiveKit SFUs, and wait for them"
+	@echo "  make matrixrtc-seed  - Create alice@rc1, carol@rc2, elena@hs1 and federated rooms between them"
+	@echo "  make matrixrtc-check - Check audio and video of calls in both modes (MODE=, SCENARIO= to narrow)"
+	@echo "  make matrixrtc-down  - Stop everything, keeping data"
 
 # Install Root CA depending on OS
 .PHONY: install-root-ca
@@ -164,3 +170,24 @@ remove-ca-cert:
 	else \
 		echo "NODE_EXTRA_CA_CERTS not found in $$SHELL_RC"; \
 	fi
+
+# MatrixRTC calls between rc1, rc2 and Element (hs1); see "MatrixRTC calls" in README.md.
+.PHONY: matrixrtc-build matrixrtc-up matrixrtc-seed matrixrtc-check matrixrtc-down
+matrixrtc-build:
+	./matrixrtc/build-image.sh
+
+matrixrtc-up:
+	./matrixrtc/up.sh
+
+matrixrtc-seed:
+	./matrixrtc/seed.sh
+	./matrixrtc/seed-interop.sh
+
+MODES ?= compatibility matrix_2_0
+matrixrtc-check:
+	@for mode in $(if $(MODE),$(MODE),$(MODES)); do \
+		./matrixrtc/media-check/run.sh --mode $$mode $(foreach s,$(SCENARIO),--scenario $(s)) || exit 1; \
+	done
+
+matrixrtc-down:
+	docker compose --profile all down
