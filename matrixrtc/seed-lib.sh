@@ -50,6 +50,24 @@ ensure_user() {
 	log "created $user on $base"
 }
 
+# set_setting <base> <admin auth> <setting id> <string value>: a setting the server doesn't have (an older
+# image) is skipped with a note.
+set_setting() {
+	local base="$1" admin="$2" id="$3" value="$4" res
+	res="$(api "$base" "$admin" GET "settings/$id")"
+	if ! jq -e '.success == true' <<<"$res" >/dev/null; then
+		log "$base has no $id setting; skipped"
+		return
+	fi
+	if ! jq -e --arg v "$value" '.value == $v' <<<"$res" >/dev/null; then
+		res="$(api "$base" "$admin" POST "settings/$id" "$(jq -nc --arg v "$value" '{value: $v}')")"
+		jq -e '.success == true' <<<"$res" >/dev/null || fail "setting $id on $base: $res"
+		res="$(api "$base" "$admin" GET "settings/$id")"
+		jq -e --arg v "$value" '.value == $v' <<<"$res" >/dev/null || fail "$base kept $id at $(jq -c '.value' <<<"$res"): is it set by OVERWRITE_SETTING_?"
+	fi
+	log "$id on $base is $value"
+}
+
 # retry <description> <attempts> <command...>: runs the command every 2s until it succeeds.
 retry() {
 	local what="$1" attempts="$2" i

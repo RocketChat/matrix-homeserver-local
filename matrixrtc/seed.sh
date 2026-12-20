@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Creates alice on rc1 and carol on rc2, opens a federated DM between them from rc1, has carol
-# accept it on rc2, and checks one message arrives in each direction. Safe to re-run: existing
-# users and the existing DM are reused.
+# Points rc1 and rc2 at their SFU's server API, creates alice on rc1 and carol on rc2, opens a
+# federated DM between them from rc1, has carol accept it on rc2, and checks one message arrives in
+# each direction. Safe to re-run: existing users and the existing DM are reused.
 #
 # Usage: ./seed.sh
 
@@ -18,6 +18,11 @@ require_federation "$RC1" "$RC2"
 log "logging in as admin on both servers"
 RC1_ADMIN="$(login "$RC1" "$ADMIN_USER" "$ADMIN_PASS")"
 RC2_ADMIN="$(login "$RC2" "$ADMIN_USER" "$ADMIN_PASS")"
+
+# Each server reaches its SFU's server API on the Docker network: the client-facing LiveKit URL is
+# localhost, which inside the container is the container itself.
+set_setting "$RC1" "$RC1_ADMIN" VideoConf_LiveKit_Api_Url http://livekit-rc1:7980
+set_setting "$RC2" "$RC2_ADMIN" VideoConf_LiveKit_Api_Url http://livekit-rc2:7990
 
 ensure_user "$RC1" "$RC1_ADMIN" "$ALICE_USER" "$ALICE_PASS" 'Alice (rc1)'
 ensure_user "$RC2" "$RC2_ADMIN" "$CAROL_USER" "$CAROL_PASS" 'Carol (rc2)'

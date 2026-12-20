@@ -163,6 +163,12 @@ sharp, esbuild and `@napi-rs/pinyin` put in the bundle for the linux-musl ones
 Without `RC_IMAGE`, rc1 and rc2 run the released image named in `docker-compose.yml`, as before:
 the MatrixRTC settings are then simply unknown to them.
 
+`seed.sh` sets `VideoConf_LiveKit_Api_Url`, the address the server uses for LiveKit's server API,
+to `http://livekit-rc1:7980` on rc1 and `http://livekit-rc2:7990` on rc2. Left empty, the server
+uses the client-facing `ws://localhost:79x0`, which inside its container is the container itself,
+so closing the call's LiveKit room when a federated call ends fails. The setting comes with
+Rocket.Chat #42724; the seed skips it, with a note, on a server without it.
+
 | User    | Where           | Password            |
 | ------- | --------------- | ------------------- |
 | `alice` | https://rc1     | `Alice-MatrixRTC-1` |
