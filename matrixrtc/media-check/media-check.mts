@@ -249,19 +249,31 @@ const rcDirectWith = async (auth: RcAuth, peer: string): Promise<RcRoom> => {
 	return room;
 };
 
+/** A server without the mode setting announces only in `compatibility`, which is then the only mode it can be checked in. */
+const readMode = async (admin: RcAuth): Promise<unknown> => {
+	try {
+		return (await rcApi<{ value: unknown }>(admin, 'GET', 'settings/Federation_Service_MatrixRTC_Mode')).value;
+	} catch (error) {
+		if (mode === 'compatibility' && /HTTP 4\d\d/.test(String(error))) {
+			return undefined;
+		}
+		throw error;
+	}
+};
+
 const setMode = async (): Promise<void> => {
 	for (const base of [ALICE.base, CAROL.base]) {
 		const admin = await rcLogin(base, RC_ADMIN.user, RC_ADMIN.password);
 		const enabled = await rcApi<{ value: unknown }>(admin, 'GET', 'settings/Federation_Service_MatrixRTC_Enabled');
-		const current = await rcApi<{ value: unknown }>(admin, 'GET', 'settings/Federation_Service_MatrixRTC_Mode');
+		const current = await readMode(admin);
 		report.settings[base] = {
 			Federation_Service_MatrixRTC_Enabled: enabled.value,
-			before: current.value,
+			before: current ?? 'absent: compatibility only',
 		};
-		if (args['dry-run'] || args['skip-settings']) {
+		if (current === undefined || args['dry-run'] || args['skip-settings']) {
 			continue;
 		}
-		if (current.value !== mode) {
+		if (current !== mode) {
 			await rcApi(admin, 'POST', 'settings/Federation_Service_MatrixRTC_Mode', {
 				value: mode,
 			});
