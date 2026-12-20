@@ -1,0 +1,16 @@
+{
+	"name": "matrixrtc-media-check",
+	"private": true,
+	"description": "Checks audio and video of federated MatrixRTC calls between rc1, rc2 and Element (hs1) from WebRTC statistics.",
+	"type": "module",
+	"engines": {
+		"node": ">=22.18"
+	},
+	"dependencies": {
+		"playwright": "1.52.0"
+	},
+	"devDependencies": {
+		"@types/node": "^22.18.0",
+		"typescript": "~5.9.0"
+	}
+}

@@ -60,3 +60,67 @@ ip_range_whitelist:
   - '0.0.0.0/0'
 
 # vim:ft=yaml
+
+# MatrixRTC (Element Call): the LiveKit transport its clients discover, sticky events for Matrix 2.0
+# call memberships and for rings and declines, and delayed events so a vanished client leaves its call.
+# Follows Element Call's self-hosting guide for the pinned Synapse.
+public_baseurl: https://hs1/
+serve_client_wellknown: true
+extra_well_known_client_content:
+  org.matrix.msc4143.rtc_foci:
+    - type: livekit
+      livekit_service_url: https://hs1/livekit/jwt
+experimental_features:
+  # The unstable /rtc/transports endpoint, for clients that don't use the stable one.
+  msc4143_enabled: true
+  msc4222_enabled: true
+  # MSC4354 sticky events: matrix_2_0 memberships, rings and declines.
+  msc4354_enabled: true
+  # MSC4075 push rules, so a ring that mentions an Element user notifies them.
+  msc4075_enabled: true
+max_event_delay_duration: 24h
+# Only `livekit_service_url`: Element Call then gets its tokens from lk-jwt-hs1 with OpenID, as deployed
+# Element Call does. A `url` would make it ask Synapse instead (MSC4195).
+matrix_rtc:
+  transports:
+    - type: livekit
+      livekit_service_url: https://hs1/livekit/jwt
+
+# Development rate limits: call key sharing is bursty, Element Call restarts its delayed leave every few
+# seconds, and the seeds and media check log in, create rooms and join them many times in a row.
+rc_message:
+  per_second: 10000
+  burst_count: 10000
+rc_delayed_event_mgmt:
+  per_second: 10000
+  burst_count: 10000
+rc_room_creation:
+  per_second: 10000
+  burst_count: 10000
+rc_login:
+  address:
+    per_second: 10000
+    burst_count: 10000
+  account:
+    per_second: 10000
+    burst_count: 10000
+  failed_attempts:
+    per_second: 10000
+    burst_count: 10000
+rc_joins:
+  local:
+    per_second: 10000
+    burst_count: 10000
+  remote:
+    per_second: 10000
+    burst_count: 10000
+rc_invites:
+  per_room:
+    per_second: 10000
+    burst_count: 10000
+  per_user:
+    per_second: 10000
+    burst_count: 10000
+rc_to_device:
+  per_second: 10000
+  burst_count: 10000
