@@ -196,7 +196,7 @@ leaving ends the call on each server. It writes `report.json` and screenshots un
 later and installs its own Playwright on first run.
 
 ```shell
-make matrixrtc-check                                  # every scenario, in both modes
+make matrixrtc-check                                  # rc1-rc2 and rc1-hs1, in both modes
 make matrixrtc-check MODE=matrix_2_0 SCENARIO=rc1-rc2
 ./matrixrtc/media-check/run.sh --scenario rc1-hs1 --start-from element   # Element places the call
 ./matrixrtc/media-check/run.sh --help
@@ -212,6 +212,26 @@ make matrixrtc-check MODE=matrix_2_0 SCENARIO=rc1-rc2
 `hs1-control` tells a problem in the environment from one in Rocket.Chat. On macOS, run the check
 from a terminal app that may use the microphone (System Settings > Privacy & Security > Microphone):
 Chrome waits for that permission before opening its fake devices.
+
+The scenarios below check what Rocket.Chat #42724 adds, so they run only when named, against an
+image with it; `--mode` applies to them as to the others.
+
+| Scenario            | Checks                                                                                                                                                       |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `sfu-room`          | after an rc1–rc2 call, each server's LiveKit room is gone within 5 s of its conference ending (read from each SFU's room list, with the compose file's keys) |
+| `decline-rc2`       | carol@rc2 declines alice@rc1's call: both servers record it, alice sees "Declined", carol never joins, and the call ends once alice hangs up                 |
+| `decline-element`   | the same with elena@hs1 declining in Element                                                                                                                 |
+| `long-call`         | an rc1–rc2 call held past the 10-minute federated token (`--hold-minutes`, 12 by default): media at every minute, then media and mute both ways              |
+| `add-participants`  | adding a non-member of `#matrixrtc-interop` to a call in it is refused (`error-videoconf-federation-non-member`), a mixed request too, a member is added     |
+| `add-people-button` | the call's people panel has no "Add people" in a federated DM or `#matrixrtc-interop`, and has it in a private group of rc1 only                             |
+
+`add-participants` and `add-people-button` create, the first time, `dave-outsider` on rc1 (with a
+random password) and the private group `local-only-add-people`.
+
+```shell
+./matrixrtc/media-check/run.sh --scenario decline-rc2 --scenario sfu-room
+./matrixrtc/media-check/run.sh --scenario long-call --hold-minutes 2   # the code path, not the expiry
+```
 
 ### Known limitations
 

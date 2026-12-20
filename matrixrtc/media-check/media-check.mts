@@ -2,7 +2,8 @@
 // environment, judging by each browser's WebRTC stats rather than by what the pages show. See README.md
 // next to this file for what it checks and how to run it.
 
-import { mkdir, writeFile } from 'node:fs/promises';
+import { createHmac, randomBytes } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -11,12 +12,35 @@ import { chromium } from 'playwright';
 import type { Browser, BrowserContext, BrowserContextOptions, Frame, Locator, Page } from 'playwright';
 
 type Mode = 'compatibility' | 'matrix_2_0';
-type ScenarioName = 'rc1-rc2' | 'rc1-hs1' | 'three-way' | 'hs1-control';
+type ScenarioName =
+	| 'rc1-rc2'
+	| 'rc1-hs1'
+	| 'three-way'
+	| 'hs1-control'
+	| 'sfu-room'
+	| 'decline-rc2'
+	| 'decline-element'
+	| 'long-call'
+	| 'add-participants'
+	| 'add-people-button';
 type Starter = 'rc' | 'element';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MODES: readonly Mode[] = ['compatibility', 'matrix_2_0'];
-const SCENARIOS: readonly ScenarioName[] = ['rc1-rc2', 'rc1-hs1', 'three-way', 'hs1-control'];
+const SCENARIOS: readonly ScenarioName[] = [
+	'rc1-rc2',
+	'rc1-hs1',
+	'three-way',
+	'hs1-control',
+	'sfu-room',
+	'decline-rc2',
+	'decline-element',
+	'long-call',
+	'add-participants',
+	'add-people-button',
+];
+// Scenarios that involve no Element user and no room created on hs1.
+const RC_ONLY: readonly ScenarioName[] = ['rc1-rc2', 'sfu-room', 'decline-rc2', 'long-call'];
 
 // Fixtures of seed.sh and seed-interop.sh, and the admins the compose file creates.
 const RC_ADMIN = { user: 'admin', password: 'admin' };
@@ -54,6 +78,11 @@ const CONTROL_ALIAS = '#matrixrtc-hs1-control:hs1';
 const HS1 = 'https://hs1';
 const ELEMENT = 'https://element';
 const GROUP_ALIAS = '#matrixrtc-interop:hs1';
+// A user of rc1 in none of the federated rooms, and a private group of rc1 only, both created by the scenarios that need them.
+const OUTSIDER = { user: 'dave-outsider', name: 'Dave (not in the federated rooms)' };
+const LOCAL_GROUP = 'local-only-add-people';
+// How long a federated call's LiveKit token lasts, which long-call outlives.
+const FEDERATED_TOKEN_MINUTES = 10;
 
 // Thresholds for "working well", over the sampling window.
 const MIN_VIDEO_FPS = 5;
@@ -72,6 +101,7 @@ const { values: args } = parseArgs({
 		'scenario': { type: 'string', multiple: true },
 		'start-from': { type: 'string', default: 'rc' },
 		'sample-seconds': { type: 'string', default: '15' },
+		'hold-minutes': { type: 'string', default: '12' },
 		'channel': { type: 'string', default: 'chrome' },
 		'headed': { type: 'boolean', default: false },
 		'ignore-https-errors': { type: 'boolean', default: false },
@@ -85,9 +115,13 @@ const { values: args } = parseArgs({
 if (args.help) {
 	console.log(`Usage: node media-check/media-check.mts [options]
   --mode compatibility|matrix_2_0   MatrixRTC mode set on rc1 and rc2 (and Element Call) first   [compatibility]
-  --scenario rc1-rc2|rc1-hs1|three-way|hs1-control   repeatable                                  [rc1-rc2 rc1-hs1]
+  --scenario NAME                   repeatable                                                    [rc1-rc2 rc1-hs1]
+      calls:       rc1-rc2 | rc1-hs1 | three-way | hs1-control
+      opt-in, need Rocket.Chat with #42724:
+                   sfu-room | decline-rc2 | decline-element | long-call | add-participants | add-people-button
   --start-from rc|element           who places the rc1-hs1 call                                  [rc]
   --sample-seconds N                media sampling window                                         [15]
+  --hold-minutes N                  how long long-call holds the call                             [12]
   --channel chrome|chromium|msedge  browser Playwright drives                                    [chrome]
   --headed                          show the browsers
   --ignore-https-errors             accept certificates the browser doesn't trust (mkcert CA not installed)
@@ -111,6 +145,10 @@ const startFrom = args['start-from'] as Starter;
 // Every scenario but the hs1-only control call involves both Rocket.Chat servers.
 const needsRc = args['dry-run'] || scenarios.some((name) => name !== 'hs1-control');
 const sampleSeconds = Number(args['sample-seconds']);
+const holdMinutes = Number(args['hold-minutes']);
+if (!(holdMinutes > 0)) {
+	throw new Error('--hold-minutes must be a positive number');
+}
 const outDir = path.resolve(args.out ?? path.join(HERE, 'results', `${new Date().toISOString().replace(/[:.]/g, '-')}-${mode}`));
 
 // ---------------------------------------------------------------------------------------------------
@@ -128,6 +166,8 @@ type ScenarioReport = {
 	media: Record<string, ParticipantMedia>;
 	screenshots: string[];
 	consoleErrors: Record<string, string[]>;
+	/** What a scenario records besides its checks, e.g. long-call's samples. */
+	extra?: Record<string, unknown>;
 	error?: string;
 	ok: boolean;
 };
@@ -159,7 +199,13 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 type RcAuth = { base: string; userId: string; token: string };
 
-const rcApi = async <T,>(auth: RcAuth | { base: string }, method: string, endpoint: string, body?: unknown): Promise<T> => {
+/** A REST call whose refusal is an answer too. */
+const rcRequest = async <T,>(
+	auth: RcAuth | { base: string },
+	method: string,
+	endpoint: string,
+	body?: unknown,
+): Promise<{ status: number; body: T }> => {
 	const headers: Record<string, string> = {
 		'Content-Type': 'application/json',
 	};
@@ -172,13 +218,15 @@ const rcApi = async <T,>(auth: RcAuth | { base: string }, method: string, endpoi
 		headers,
 		body: body === undefined ? undefined : JSON.stringify(body),
 	});
-	const json = (await res.json().catch(() => ({}))) as T & {
-		success?: boolean;
-	};
-	if (!res.ok) {
-		throw new Error(`${method} ${auth.base}/api/v1/${endpoint}: HTTP ${res.status} ${JSON.stringify(json)}`);
+	return { status: res.status, body: (await res.json().catch(() => ({}))) as T };
+};
+
+const rcApi = async <T,>(auth: RcAuth | { base: string }, method: string, endpoint: string, body?: unknown): Promise<T> => {
+	const res = await rcRequest<T>(auth, method, endpoint, body);
+	if (res.status < 200 || res.status >= 300) {
+		throw new Error(`${method} ${auth.base}/api/v1/${endpoint}: HTTP ${res.status} ${JSON.stringify(res.body)}`);
 	}
-	return json;
+	return res.body;
 };
 
 const rcLogin = async (base: string, user: string, password: string): Promise<RcAuth> => {
@@ -732,8 +780,8 @@ const rcStartCall = async (participant: Participant, rid: string) => {
 	participant.callId = new URL(page.url()).pathname.split('/').pop();
 };
 
-/** Answers or joins from the navbar's ongoing-calls list, as a callee does. */
-const rcJoinFromOngoingCalls = async (participant: Participant, timeout: number) => {
+/** Opens the navbar's ongoing-calls list, once it has a call. */
+const openOngoingCalls = async (participant: Participant, timeout: number): Promise<Locator> => {
 	const { home } = participant;
 	const button = home.getByRole('button', { name: /^\d+ ongoing calls?$/ });
 	await button.waitFor({ timeout });
@@ -745,6 +793,13 @@ const rcJoinFromOngoingCalls = async (participant: Participant, timeout: number)
 		}
 		await list.waitFor({ timeout: 2_000 }).catch(() => undefined);
 	}
+	return list;
+};
+
+/** Answers or joins from the navbar's ongoing-calls list, as a callee does. */
+const rcJoinFromOngoingCalls = async (participant: Participant, timeout: number) => {
+	const { home } = participant;
+	const list = await openOngoingCalls(participant, timeout);
 	// The call opens in a window of its own, or in this tab where the browser refuses the window.
 	const newWindow = participant.context.waitForEvent('page', { timeout: 30_000 });
 	const sameTab = home.waitForURL(/\/conference\/[^/?]+/, { timeout: 30_000 }).then(() => home);
@@ -916,9 +971,15 @@ const activeCallMembersOnHs1 = async (roomId: string): Promise<string[]> => {
 	return state.filter((e) => e.type === 'org.matrix.msc3401.call.member' && Object.keys(e.content).length > 0).map((e) => e.state_key);
 };
 
-const leaveAndCheck = async (scenario: ScenarioReport, participants: Participant[], matrixRoomId?: string) => {
+const leaveAndCheck = async (
+	scenario: ScenarioReport,
+	participants: Participant[],
+	matrixRoomId?: string,
+	onLeft?: (participant: Participant) => void,
+) => {
 	for (const participant of [...participants].reverse()) {
 		await participant.leave();
+		onLeft?.(participant);
 		await sleep(3000);
 		const after = await snapshot([participant.callPage as Page]);
 		const open = [...after.connections.values()].filter((pc) => pc.connectionState !== 'closed').length;
@@ -955,6 +1016,234 @@ const leaveAndCheck = async (scenario: ScenarioReport, participants: Participant
 		}
 		check(scenario.checks, 'no call memberships are left in the Matrix room (as hs1 sees it)', members.length === 0, { members });
 	}
+};
+
+// ---------------------------------------------------------------------------------------------------
+// Checks of Rocket.Chat #42724: conference ends, declines, LiveKit rooms, adding people
+// ---------------------------------------------------------------------------------------------------
+
+type CallInfoUser = { _id: string; username?: string; joinedAt?: string; declinedAt?: string };
+type CallInfo = { _id: string; status: number; users: CallInfoUser[] };
+
+const callInfo = (auth: RcAuth, callId: string) => rcApi<CallInfo>(auth, 'GET', `video-conference.info?callId=${callId}`);
+
+/** Polls until `what` gives a value; undefined once `timeout` passes. */
+const waitFor = async <T,>(what: () => Promise<T | undefined>, timeout: number, every = 1000): Promise<T | undefined> => {
+	const start = Date.now();
+	while (Date.now() - start < timeout) {
+		const value = await what().catch(() => undefined);
+		if (value !== undefined) {
+			return value;
+		}
+		await sleep(every);
+	}
+	return undefined;
+};
+
+/** The conference's status once it ended (2 and up), or undefined if it is still going after `timeout`. */
+const conferenceEnded = (auth: RcAuth, callId: string, timeout = 60_000) =>
+	waitFor(
+		async () => {
+			const { status } = await callInfo(auth, callId);
+			return status >= 2 ? status : undefined;
+		},
+		timeout,
+		2000,
+	);
+
+/** The call's user that `pattern` matches, once the server records them as having declined. */
+const declinedOn = (auth: RcAuth, callId: string, pattern: RegExp, timeout: number) =>
+	waitFor(async () => {
+		const user = (await callInfo(auth, callId)).users.find((u) => pattern.test(u.username ?? ''));
+		return user?.declinedAt ? user : undefined;
+	}, timeout);
+
+/** Whether the caller's people panel shows someone as having declined. */
+const callerSeesDeclined = async (caller: Participant) => {
+	const page = caller.callPage as Page;
+	const declined = page.getByText('Declined', { exact: true }).first();
+	if (!(await declined.isVisible().catch(() => false))) {
+		await inCallMembers(page)
+			.click()
+			.catch(() => undefined);
+	}
+	return declined.waitFor({ timeout: 20_000 }).then(
+		() => true,
+		() => false,
+	);
+};
+
+/** Packets the participant receives over a few seconds, from anyone. */
+const inboundPackets = async (participant: Participant, seconds = 5) =>
+	(await measure([participant.callPage as Page], seconds)).inbound.reduce((sum, s) => sum + s.packets, 0);
+
+/** Prefixes the names of the checks added since `from`, to tell a repeated round of checks from the first. */
+const prefixChecksSince = (scenario: ScenarioReport, from: number, prefix: string) => {
+	for (const c of scenario.checks.slice(from)) {
+		c.name = `${prefix}${c.name}`;
+	}
+};
+
+const interopRoomOn = async (auth: RcAuth): Promise<RcRoom> => {
+	const token = await mxLogin(ELENA.user, ELENA.password);
+	const { room_id: mrid } = await mxApi<{ room_id: string }>(token, 'GET', `client/v3/directory/room/${encodeURIComponent(GROUP_ALIAS)}`);
+	return rcRoomByMrid(auth, mrid);
+};
+
+/** Creates the outsider on rc1 the first time, with a password nobody needs. */
+const ensureOutsider = async () => {
+	const admin = await rcLogin(ALICE.base, RC_ADMIN.user, RC_ADMIN.password);
+	const exists = await rcRequest(admin, 'GET', `users.info?username=${OUTSIDER.user}`);
+	if (exists.status === 200) {
+		return;
+	}
+	await rcApi(admin, 'POST', 'users.create', {
+		username: OUTSIDER.user,
+		name: OUTSIDER.name,
+		email: `${OUTSIDER.user}@rc1.test`,
+		password: `${randomBytes(18).toString('base64url')}-Aa1!`,
+		verified: true,
+		requirePasswordChange: false,
+		sendWelcomeEmail: false,
+	});
+	log(`created ${OUTSIDER.user} on ${ALICE.base}`);
+};
+
+// LiveKit's server API, as Rocket.Chat reaches it, with the keys docker-compose.yml gives each SFU.
+
+type SfuName = 'rc1' | 'rc2';
+const SFU_NAMES: readonly SfuName[] = ['rc1', 'rc2'];
+type LkRoom = { name: string; sid?: string; num_participants?: number; num_publishers?: number };
+
+/** A compose variable as compose reads it: from the environment, else from .env, else its default in docker-compose.yml. */
+const composeVariable = async (name: string, fallback: string): Promise<string> => {
+	if (process.env[name]) {
+		return process.env[name];
+	}
+	const dotEnv = await readFile(path.join(HERE, '..', '..', '.env'), 'utf8').catch(() => '');
+	const line = dotEnv.split('\n').find((l) => l.startsWith(`${name}=`));
+	const value = line
+		?.slice(name.length + 1)
+		.trim()
+		.replace(/^(['"])(.*)\1$/, '$2');
+	return value || fallback;
+};
+
+const sfuAccess = async (sfu: SfuName) => {
+	const prefix = `LIVEKIT_${sfu.toUpperCase()}_API_`;
+	return {
+		url: sfu === 'rc1' ? 'http://localhost:7980' : 'http://localhost:7990',
+		key: await composeVariable(`${prefix}KEY`, `${sfu}devkey`),
+		secret: await composeVariable(`${prefix}SECRET`, `${sfu}-dev-secret-0123456789abcdef0123456789`),
+	};
+};
+
+/** A short-lived LiveKit token that may list rooms. */
+const lkToken = (key: string, secret: string) => {
+	const now = Math.floor(Date.now() / 1000);
+	const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+	const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
+		iss: key,
+		sub: 'media-check',
+		nbf: now - 10,
+		exp: now + 600,
+		video: { roomList: true },
+	})}`;
+	return `${unsigned}.${createHmac('sha256', secret).update(unsigned).digest('base64url')}`;
+};
+
+const lkRooms = async (sfu: SfuName): Promise<LkRoom[]> => {
+	const { url, key, secret } = await sfuAccess(sfu);
+	const res = await fetch(`${url}/twirp/livekit.RoomService/ListRooms`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${lkToken(key, secret)}` },
+		body: '{}',
+	});
+	if (!res.ok) {
+		throw new Error(`ListRooms on livekit-${sfu}: HTTP ${res.status} ${await res.text()}`);
+	}
+	return (((await res.json()) as { rooms?: LkRoom[] }).rooms ?? []).map(({ name, sid, num_participants, num_publishers }) => ({
+		name,
+		sid,
+		num_participants,
+		num_publishers,
+	}));
+};
+
+const allLkRooms = async (): Promise<Record<SfuName, LkRoom[]>> => ({ rc1: await lkRooms('rc1'), rc2: await lkRooms('rc2') });
+
+const sfuRoomsDuringCall = async (scenario: ScenarioReport) => {
+	const during = await allLkRooms();
+	check(
+		scenario.checks,
+		'livekit-rc1 and livekit-rc2 each have a room with participants during the call',
+		SFU_NAMES.every((sfu) => during[sfu].some((r) => (r.num_participants ?? 0) > 0)),
+		during,
+	);
+	return during;
+};
+
+// How soon after its conference ends a server's LiveKit room must be gone; LiveKit closes an empty room by
+// itself only after its departure timeout (20 s by default).
+const ROOM_GONE_SECONDS = 5;
+
+/**
+ * Times, from when the participants start leaving, each leave, each server's conference ending and each
+ * room seen during the call disappearing from its SFU; `finish` judges each server's room against its
+ * own conference.
+ */
+const watchCallEnd = (participants: Participant[], during: Record<SfuName, LkRoom[]>) => {
+	const t0 = Date.now();
+	const events: Record<string, number> = {};
+	const mark = (event: string) => {
+		events[event] ??= (Date.now() - t0) / 1000;
+	};
+	const roomGone = (sfu: SfuName, room: LkRoom) => `livekit-${sfu} room ${room.name} gone`;
+	const conferenceEnd = (base?: string) => `conference on ${base} ended`;
+	let stopped = false;
+	const polling = (async () => {
+		while (!stopped && Date.now() - t0 < 180_000) {
+			try {
+				const now = await allLkRooms();
+				for (const sfu of SFU_NAMES) {
+					for (const room of during[sfu].filter((r) => !now[sfu].some((n) => n.name === r.name))) {
+						mark(roomGone(sfu, room));
+					}
+				}
+				for (const p of participants.filter((x) => x.rcAuth && x.callId)) {
+					const status = await conferenceStatus(p).catch(() => undefined);
+					if (status !== undefined && status >= 2) {
+						mark(conferenceEnd(p.rcAuth?.base));
+					}
+				}
+			} catch (error) {
+				mark(`error ${String(error).slice(0, 120)}`);
+			}
+			await sleep(500);
+		}
+	})();
+	return {
+		left: (participant: Participant) => mark(`${participant.name} left`),
+		async finish(scenario: ScenarioReport) {
+			const expected = SFU_NAMES.flatMap((sfu) => during[sfu].map((room) => roomGone(sfu, room)));
+			await waitFor(async () => (expected.every((e) => events[e] !== undefined) ? true : undefined), 60_000, 500);
+			stopped = true;
+			await polling;
+			const judge = (sfu: SfuName) => {
+				const ended = events[conferenceEnd(`https://${sfu}`)] as number | undefined;
+				const gone = during[sfu].map((room) => events[roomGone(sfu, room)] as number | undefined);
+				const ok = ended !== undefined && gone.length > 0 && gone.every((g) => g !== undefined && g - ended <= ROOM_GONE_SECONDS);
+				return { conferenceEndedAt: ended, roomsGoneAt: gone, ok };
+			};
+			const perSfu = { rc1: judge('rc1'), rc2: judge('rc2') };
+			check(
+				scenario.checks,
+				`the call's room on livekit-rc1 and on livekit-rc2 is gone within ${ROOM_GONE_SECONDS} s of that server's conference ending`,
+				SFU_NAMES.every((sfu) => perSfu[sfu].ok),
+				{ during, events, perSfu, roomsAfter: await allLkRooms().catch((error: unknown) => String(error)) },
+			);
+		},
+	};
 };
 
 // ---------------------------------------------------------------------------------------------------
@@ -1100,6 +1389,307 @@ const runScenario = async (name: ScenarioName) => {
 			await checkMediaFlows(scenario, participants);
 			await leaveAndCheck(scenario, participants, mrid);
 		}
+
+		if (name === 'sfu-room') {
+			const alice = await openRc(ALICE);
+			const carol = await openRc(CAROL);
+			participants.push(alice, carol);
+			const dm = await rcDirectWith(alice.rcAuth as RcAuth, CAROL.mxid);
+			await rcStartCall(alice, dm._id);
+			await rcJoinFromOngoingCalls(carol, 60_000);
+			check(scenario.checks, `${carol.name} was rung and answered`, true);
+			await Promise.all(participants.map(devicesOn));
+			await sleep(5000);
+			await Promise.all(participants.map((p) => screenshot(scenario, p, 'in-call')));
+			await checkMediaFlows(scenario, participants);
+			const watcher = watchCallEnd(participants, await sfuRoomsDuringCall(scenario));
+			await leaveAndCheck(scenario, participants, undefined, watcher.left);
+			await watcher.finish(scenario);
+		}
+
+		if (name === 'decline-rc2') {
+			const alice = await openRc(ALICE);
+			const carol = await openRc(CAROL);
+			participants.push(alice, carol);
+			const aliceAuth = alice.rcAuth as RcAuth;
+			const carolAuth = carol.rcAuth as RcAuth;
+			const dm = await rcDirectWith(aliceAuth, CAROL.mxid);
+			await rcStartCall(alice, dm._id);
+			const callId = alice.callId as string;
+			const list = await openOngoingCalls(carol, 60_000);
+			const ringing = list.getByRole('listitem').filter({ hasText: 'Ringing' }).first();
+			await ringing.waitFor({ timeout: 30_000 });
+			check(scenario.checks, `${carol.name} is rung`, true);
+			await screenshot(scenario, carol, 'rung');
+			// rc2's own copy of the call: the latest one ringing carol.
+			const { calls } = await rcApi<{ calls: { callId: string; declined?: boolean; ringingAt?: string }[] }>(
+				carolAuth,
+				'GET',
+				'video-conference.joinable',
+			);
+			const rc2CallId = calls
+				.filter((c) => c.ringingAt && !c.declined)
+				.sort((a, b) => String(b.ringingAt).localeCompare(String(a.ringingAt)))[0]?.callId;
+			await ringing.getByRole('button', { name: 'Decline', exact: true }).click();
+			await sleep(1500);
+			await screenshot(scenario, carol, 'declined');
+
+			const onRc2 = rc2CallId ? await declinedOn(carolAuth, rc2CallId, new RegExp(`^${CAROL.user}$`), 15_000) : undefined;
+			check(scenario.checks, `rc2 records ${carol.name}'s decline`, onRc2 !== undefined, { rc2CallId, user: onRc2 });
+			const onRc1 = await declinedOn(aliceAuth, callId, new RegExp(CAROL.user), 30_000);
+			check(scenario.checks, `rc1 (the caller's server) records ${carol.name}'s decline`, onRc1 !== undefined, {
+				callId,
+				users: (await callInfo(aliceAuth, callId)).users,
+			});
+			check(scenario.checks, `the caller's people panel shows ${carol.name} as Declined`, await callerSeesDeclined(alice));
+			await screenshot(scenario, alice, 'sees-declined');
+			const carolOnRc1 = (await callInfo(aliceAuth, callId)).users.find((u) => u.username?.includes(CAROL.user));
+			check(scenario.checks, `${carol.name} never joins the call on rc1`, !!carolOnRc1 && !carolOnRc1.joinedAt, carolOnRc1);
+			const packets = await inboundPackets(alice);
+			check(scenario.checks, `the caller receives no media from ${carol.name}`, packets === 0, { inboundPackets: packets });
+
+			await alice.leave();
+			const rc1End = await conferenceEnded(aliceAuth, callId);
+			check(scenario.checks, 'the call ends on rc1 once the caller hangs up', rc1End !== undefined, { callId, status: rc1End });
+			if (rc2CallId) {
+				const rc2End = await conferenceEnded(carolAuth, rc2CallId);
+				check(scenario.checks, 'the call ends on rc2 once the caller hangs up', rc2End !== undefined, { rc2CallId, status: rc2End });
+			}
+		}
+
+		if (name === 'decline-element') {
+			const alice = await openRc(ALICE);
+			const elena = await openElement();
+			participants.push(alice, elena);
+			const aliceAuth = alice.rcAuth as RcAuth;
+			const dm = await rcDirectWith(aliceAuth, ELENA.mxid);
+			const mrid = dm.federation?.mrid as string;
+			await elena.home.goto(`${ELEMENT}/#/home`);
+			await sleep(3000);
+			await rcStartCall(alice, dm._id);
+			const callId = alice.callId as string;
+			const rung = await elena.home
+				.getByText(/^Incoming (video|voice) call$/)
+				.first()
+				.waitFor({ timeout: 60_000 })
+				.then(
+					() => true,
+					() => false,
+				);
+			await screenshot(scenario, elena, 'rung');
+			check(scenario.checks, `${elena.name} sees the incoming call toast`, rung);
+			if (rung) {
+				await elena.home
+					.getByRole('button', { name: /^(Decline|Reject)$/ })
+					.first()
+					.click();
+				await sleep(1500);
+				await screenshot(scenario, elena, 'declined');
+				const onRc1 = await declinedOn(aliceAuth, callId, new RegExp(ELENA.user), 30_000);
+				check(scenario.checks, `rc1 records ${elena.name}'s decline`, onRc1 !== undefined, {
+					callId,
+					users: (await callInfo(aliceAuth, callId)).users,
+				});
+				check(scenario.checks, `the caller's people panel shows ${elena.name} as Declined`, await callerSeesDeclined(alice));
+				await screenshot(scenario, alice, 'sees-declined');
+				const elenaOnRc1 = (await callInfo(aliceAuth, callId)).users.find((u) => u.username?.includes(ELENA.user));
+				check(scenario.checks, `${elena.name} never joins the call on rc1`, !elenaOnRc1?.joinedAt, elenaOnRc1);
+				if (mode === 'compatibility') {
+					const members = await activeCallMembersOnHs1(mrid);
+					check(scenario.checks, `${elena.name} has no call membership in the room`, !members.includes(ELENA.mxid), { members });
+				}
+				const packets = await inboundPackets(alice);
+				check(scenario.checks, `the caller receives no media from ${elena.name}`, packets === 0, { inboundPackets: packets });
+			}
+			await alice.leave();
+			const rc1End = await conferenceEnded(aliceAuth, callId);
+			check(scenario.checks, 'the call ends on rc1 once the caller hangs up', rc1End !== undefined, { callId, status: rc1End });
+			if (mode === 'compatibility') {
+				const empty = await waitFor(async () => ((await activeCallMembersOnHs1(mrid)).length === 0 ? true : undefined), 30_000, 3000);
+				check(scenario.checks, 'no call memberships are left in the Matrix room (as hs1 sees it)', empty === true, {
+					members: await activeCallMembersOnHs1(mrid),
+				});
+			}
+		}
+
+		if (name === 'long-call') {
+			const alice = await openRc(ALICE);
+			const carol = await openRc(CAROL);
+			participants.push(alice, carol);
+			const t0 = Date.now();
+			// When the clients ask for tokens and configuration again, for the report.
+			const requests: { who: string; atSeconds: number; endpoint: string; status: number }[] = [];
+			for (const p of participants) {
+				p.context.on('response', (response) => {
+					const match = /video-conference\.(callConfig|federatedToken|heartbeat|join)/.exec(response.url());
+					if (match) {
+						requests.push({ who: p.name, atSeconds: Math.round((Date.now() - t0) / 1000), endpoint: match[1], status: response.status() });
+					}
+				});
+			}
+			if (holdMinutes <= FEDERATED_TOKEN_MINUTES) {
+				log(
+					`holding ${holdMinutes} min, within the ${FEDERATED_TOKEN_MINUTES}-minute token lifetime: this runs the checks, not the expiry`,
+				);
+			}
+			const dm = await rcDirectWith(alice.rcAuth as RcAuth, CAROL.mxid);
+			await rcStartCall(alice, dm._id);
+			await rcJoinFromOngoingCalls(carol, 60_000);
+			check(scenario.checks, `${carol.name} was rung and answered`, true);
+			await Promise.all(participants.map(devicesOn));
+			await sleep(3000);
+			await Promise.all(participants.map((p) => screenshot(scenario, p, 'in-call')));
+			await checkMediaFlows(scenario, participants);
+			const during = await sfuRoomsDuringCall(scenario);
+
+			const holdStart = Date.now();
+			const samples: { minute: number; healthy: boolean }[] = [];
+			while (Date.now() - holdStart < holdMinutes * 60_000) {
+				await sleep(Math.min(60_000, holdMinutes * 60_000 - (Date.now() - holdStart)));
+				const [toAlice, toCarol] = await Promise.all([measure([alice.callPage as Page], 5), measure([carol.callPage as Page], 5)]);
+				const sample = {
+					minute: Math.round(((Date.now() - holdStart) / 60_000) * 10) / 10,
+					alice: {
+						videoFps: Math.round(videoRate(toAlice) * 10) / 10,
+						audioEnergy: audioEnergy(toAlice),
+						states: toAlice.connectionStates,
+					},
+					carol: {
+						videoFps: Math.round(videoRate(toCarol) * 10) / 10,
+						audioEnergy: audioEnergy(toCarol),
+						states: toCarol.connectionStates,
+					},
+				};
+				const healthy = [sample.alice, sample.carol].every((s) => s.videoFps >= MIN_VIDEO_FPS && s.audioEnergy > 0);
+				samples.push({ ...sample, healthy });
+				log(`held ${sample.minute} min: alice gets ${sample.alice.videoFps} fps, carol ${sample.carol.videoFps} fps`);
+			}
+			scenario.extra = { holdMinutes, tokenMinutes: FEDERATED_TOKEN_MINUTES, samples, requests };
+			check(
+				scenario.checks,
+				`media flows both ways at every one-minute sample over ${holdMinutes} min`,
+				samples.length > 0 && samples.every((s) => s.healthy),
+				samples,
+			);
+			await Promise.all(participants.map((p) => screenshot(scenario, p, 'after-hold')));
+
+			const from = scenario.checks.length;
+			await checkMediaFlows(scenario, participants);
+			await checkMuteReflected(scenario, alice, carol, 'mic');
+			await checkMuteReflected(scenario, alice, carol, 'camera');
+			await checkMuteReflected(scenario, carol, alice, 'mic');
+			await checkMuteReflected(scenario, carol, alice, 'camera');
+			prefixChecksSince(scenario, from, `after ${holdMinutes} min: `);
+			const watcher = watchCallEnd(participants, during);
+			await leaveAndCheck(scenario, participants, undefined, watcher.left);
+			await watcher.finish(scenario);
+		}
+
+		if (name === 'add-participants') {
+			const alice = await openRc(ALICE);
+			participants.push(alice);
+			const aliceAuth = alice.rcAuth as RcAuth;
+			const room = await interopRoomOn(aliceAuth);
+			await ensureOutsider();
+			const { members } = await rcApi<{ members: { username: string }[] }>(
+				aliceAuth,
+				'GET',
+				`rooms.membersOrderedByRole?roomId=${room._id}&count=100`,
+			);
+			const memberNames = members.map((m) => m.username);
+			check(
+				scenario.checks,
+				`${OUTSIDER.user} is not a member of the federated room, ${CAROL.mxid} is`,
+				!memberNames.includes(OUTSIDER.user) && memberNames.includes(CAROL.mxid),
+				{ memberNames },
+			);
+
+			await rcStartCall(alice, room._id);
+			const callId = alice.callId as string;
+			const add = (users: string[]) =>
+				rcRequest<Record<string, unknown>>(aliceAuth, 'POST', 'video-conference.add-participants', { callId, users });
+			const onCall = async () => (await callInfo(aliceAuth, callId)).users.map((u) => u.username);
+			const refused = (res: { status: number; body: unknown }) =>
+				res.status >= 400 && JSON.stringify(res.body).includes('error-videoconf-federation-non-member');
+
+			const outsiderOnly = await add([OUTSIDER.user]);
+			const afterOutsider = await onCall();
+			check(
+				scenario.checks,
+				`adding ${OUTSIDER.user} (not in the room) to the running federated call is refused with error-videoconf-federation-non-member`,
+				refused(outsiderOnly) && !afterOutsider.includes(OUTSIDER.user),
+				{ response: outsiderOnly, after: afterOutsider },
+			);
+
+			const mixed = await add([OUTSIDER.user, CAROL.mxid]);
+			const afterMixed = await onCall();
+			check(
+				scenario.checks,
+				'adding a non-member together with a room member is refused as a whole, and nobody is added',
+				refused(mixed) && !afterMixed.includes(OUTSIDER.user) && !afterMixed.includes(CAROL.mxid),
+				{ response: mixed, after: afterMixed },
+			);
+
+			const member = await add([CAROL.mxid]);
+			const afterMember = await onCall();
+			const added = member.body.added;
+			check(
+				scenario.checks,
+				`adding a member of the room (${CAROL.mxid}) to the running federated call works`,
+				member.status === 200 && Array.isArray(added) && added.length === 1 && afterMember.includes(CAROL.mxid),
+				{ response: member, after: afterMember },
+			);
+			await screenshot(scenario, alice, 'after-adds');
+
+			await alice.leave();
+			const ended = await conferenceEnded(aliceAuth, callId, 90_000);
+			check(scenario.checks, 'the call ends on rc1 once alice leaves', ended !== undefined, { callId, status: ended });
+		}
+
+		if (name === 'add-people-button') {
+			const alice = await openRc(ALICE);
+			participants.push(alice);
+			const aliceAuth = alice.rcAuth as RcAuth;
+			/** Starts a call in the room, counts "Add people" buttons in the call's people panel, and ends the call. */
+			const addPeopleButtons = async (rid: string, label: string) => {
+				await rcStartCall(alice, rid);
+				const page = alice.callPage as Page;
+				const callId = alice.callId as string;
+				await sleep(3000);
+				const people = page.getByText('People', { exact: true }).first();
+				if (!(await people.isVisible().catch(() => false))) {
+					await inCallMembers(page).click();
+				}
+				await people.waitFor({ timeout: 20_000 });
+				await sleep(1500);
+				const count = await page.getByRole('button', { name: 'Add people' }).count();
+				await screenshot(scenario, alice, `${label}-people-panel`);
+				await alice.leave();
+				await conferenceEnded(aliceAuth, callId, 90_000);
+				await page.close().catch(() => undefined);
+				alice.callPage = undefined;
+				return { count, callId, rid };
+			};
+
+			const dm = await addPeopleButtons((await rcDirectWith(aliceAuth, CAROL.mxid))._id, 'federated-dm');
+			check(scenario.checks, 'no "Add people" in the people panel of a federated DM call (rc1 and rc2)', dm.count === 0, dm);
+			const interop = await addPeopleButtons((await interopRoomOn(aliceAuth))._id, 'federated-interop-room');
+			check(scenario.checks, `no "Add people" in the people panel of a call in ${GROUP_ALIAS}`, interop.count === 0, interop);
+
+			await ensureOutsider();
+			const existing = await rcRequest<{ group?: { _id: string } }>(aliceAuth, 'GET', `groups.info?roomName=${LOCAL_GROUP}`);
+			const group =
+				existing.body.group ??
+				(await rcApi<{ group: { _id: string } }>(aliceAuth, 'POST', 'groups.create', { name: LOCAL_GROUP, members: [OUTSIDER.user] }))
+					.group;
+			const local = await addPeopleButtons(group._id, 'local-group');
+			check(
+				scenario.checks,
+				`"Add people" is in the people panel of a call in a local-only private group (${LOCAL_GROUP})`,
+				local.count > 0,
+				local,
+			);
+		}
 	} catch (error) {
 		scenario.error = error instanceof Error ? (error.stack ?? error.message) : String(error);
 		log(`ERROR in ${name}: ${scenario.error}`);
@@ -1236,7 +1826,7 @@ const environment = async () => {
 		element: element?.trim(),
 		jwtHealth: jwt,
 	};
-	if (scenarios.some((s) => s !== 'rc1-rc2') || args['dry-run']) {
+	if (scenarios.some((s) => !RC_ONLY.includes(s)) || args['dry-run']) {
 		check(report.checks, 'hs1 advertises sticky events (org.matrix.msc4354)', features['org.matrix.msc4354'] === true);
 		check(report.checks, 'hs1 lk-jwt-service is healthy', jwt === 200, jwt);
 		check(report.checks, 'Element is up', element !== undefined);
